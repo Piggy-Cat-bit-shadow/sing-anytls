@@ -38,6 +38,12 @@ type session struct {
 	streams      map[uint32]*stream
 	streamID     atomic.Uint32
 	peerVersion  atomic.Uint32
+	// peerVersionReady is closed once the peer's settings have been processed, whatever
+	// version they carried: after that point peerVersion (0 for a legacy or malformed
+	// peer) is the final answer. CloseWrite waits on it because a stream can be written
+	// to before the server's settings frame has been read.
+	peerVersionReady chan struct{}
+	peerVersionOnce  sync.Once
 
 	timeoutAccess    sync.Mutex
 	openTimeout      *time.Timer
@@ -66,7 +72,7 @@ type session struct {
 func newClientSession(client *Client, conn net.Conn) *session {
 	factory := client.padding.Load()
 	settingsData := settings{
-		settingVersion:    strconv.Itoa(protocolVersion),
+		settingVersion:    strconv.Itoa(halfCloseVersion),
 		settingClient:     client.clientMetadata,
 		settingPaddingMD5: factory.md5Sum,
 	}.Bytes()
@@ -86,6 +92,8 @@ func newClientSession(client *Client, conn net.Conn) *session {
 		streams:     make(map[uint32]*stream),
 		done:        make(chan struct{}),
 		client:      client,
+
+		peerVersionReady: make(chan struct{}),
 	}
 }
 
@@ -101,6 +109,8 @@ func newServerSession(ctx context.Context, service *Service, conn net.Conn, sour
 		service:        service,
 		serviceContext: ctx,
 		source:         source,
+
+		peerVersionReady: make(chan struct{}),
 	}
 }
 
@@ -180,10 +190,74 @@ func (s *session) finishStream(streamID uint32, notify bool) error {
 	return err
 }
 
+// detachStream removes a stream that has nothing left to send from the session, without
+// writing a frame: a caller that has already completed the FIN exchange has nothing to
+// tell the peer, and one that never handshook never had a peer-side stream at all.
+func (s *session) detachStream(streamID uint32) {
+	s.streamAccess.Lock()
+	delete(s.streams, streamID)
+	s.streamAccess.Unlock()
+	if s.client != nil && !s.IsClosed() {
+		s.client.releaseSession(s)
+	}
+}
+
 func (s *session) hasStreams() bool {
 	s.streamAccess.RLock()
 	defer s.streamAccess.RUnlock()
 	return len(s.streams) > 0
+}
+
+// setPeerVersion records the protocol version the peer advertised and settles the
+// negotiation CloseWrite waits for. The store happens before the channel is closed so a
+// waiter that wakes on the close always observes the version.
+func (s *session) setPeerVersion(version int) {
+	s.peerVersion.Store(uint32(version))
+	s.peerVersionOnce.Do(func() {
+		close(s.peerVersionReady)
+	})
+}
+
+// markPeerVersionSettled ends the negotiation without a version: the peer is legacy (or
+// sent settings this implementation cannot parse), which is the final answer.
+func (s *session) markPeerVersionSettled() {
+	s.peerVersionOnce.Do(func() {
+		close(s.peerVersionReady)
+	})
+}
+
+// peerHalfClose reports whether the peer advertised half-close support.
+func (s *session) peerHalfClose() bool {
+	return s.peerVersion.Load() >= halfCloseVersion
+}
+
+// waitPeerHalfClose waits for the peer's settings to be processed and reports whether it
+// advertised half-close support. A stream can carry data before the server's settings
+// frame has been read, so this is what keeps CloseWrite from guessing; a peer that never
+// sends settings is treated as legacy after halfCloseNegotiationTimeout.
+func (s *session) waitPeerHalfClose(target *stream) bool {
+	select {
+	case <-s.done:
+		return false
+	default:
+	}
+	select {
+	case <-s.peerVersionReady:
+		return s.peerHalfClose()
+	default:
+	}
+	timer := time.NewTimer(halfCloseNegotiationTimeout)
+	defer timer.Stop()
+	select {
+	case <-s.peerVersionReady:
+		return s.peerHalfClose()
+	case <-target.done:
+		return false
+	case <-s.done:
+		return false
+	case <-timer.C:
+		return s.peerHalfClose()
+	}
 }
 
 // sing-anytls 0.0.11 session.Session.OpenStream: the reference client only arms the
@@ -356,12 +430,25 @@ func (s *session) handleFIN(streamID uint32, length int) error {
 	if err != nil {
 		return err
 	}
-	s.streamAccess.Lock()
+	if s.peerVersion.Load() < halfCloseVersion {
+		// Legacy peer: FIN closes the whole stream and is never answered.
+		s.streamAccess.Lock()
+		target := s.streams[streamID]
+		delete(s.streams, streamID)
+		s.streamAccess.Unlock()
+		if target != nil {
+			target.closeByPeer()
+		}
+		return nil
+	}
+	s.streamAccess.RLock()
 	target := s.streams[streamID]
-	delete(s.streams, streamID)
-	s.streamAccess.Unlock()
+	s.streamAccess.RUnlock()
 	if target != nil {
-		target.closeByPeer()
+		// Half-close-aware peer: the first FIN only ends the reading direction, a
+		// second one finishes the stream. The stream is kept so the writing direction
+		// (and any reply already queued behind the FIN) still works.
+		target.closeReadByPeer()
 	}
 	return nil
 }
@@ -386,10 +473,14 @@ func (s *session) handleSettings(length int) error {
 	}
 	version, err := strconv.Atoi(peerSettings[settingVersion])
 	if err != nil || version < protocolVersion {
+		// The peer is final: it will not use any version-2 behaviour, so it is legacy
+		// for half-close too. Settle the negotiation so CloseWrite does not wait for a
+		// server-settings frame that will never be sent.
+		s.markPeerVersionSettled()
 		return nil
 	}
-	s.peerVersion.Store(uint32(version))
-	return s.writeFrame(commandServerSettings, 0, settings{settingVersion: strconv.Itoa(protocolVersion)}.Bytes())
+	s.setPeerVersion(version)
+	return s.writeFrame(commandServerSettings, 0, settings{settingVersion: strconv.Itoa(halfCloseVersion)}.Bytes())
 }
 
 func (s *session) handleServerSettings(length int) error {
@@ -403,7 +494,9 @@ func (s *session) handleServerSettings(length int) error {
 	version, err := strconv.Atoi(parseSettings(buffer.Bytes())[settingVersion])
 	buffer.Release()
 	if err == nil && version > 0 {
-		s.peerVersion.Store(uint32(version))
+		s.setPeerVersion(version)
+	} else {
+		s.markPeerVersionSettled()
 	}
 	return nil
 }

@@ -34,6 +34,8 @@ type stream struct {
 	writeDeadline pipe.Deadline
 
 	writeAccess     sync.Mutex
+	writeShutdown   atomic.Bool
+	peerFin         atomic.Bool
 	handshakeAccess sync.Mutex
 	handshakeDone   atomic.Bool
 
@@ -291,6 +293,10 @@ func (s *stream) Write(p []byte) (int, error) {
 	}
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
+	if s.writeShutdown.Load() {
+		// The FIN is the last frame this stream puts on the wire.
+		return 0, net.ErrClosed
+	}
 	return s.session.writeData(s, p)
 }
 
@@ -307,6 +313,10 @@ func (s *stream) WriteBuffer(buffer *buf.Buffer) error {
 	}
 	s.writeAccess.Lock()
 	defer s.writeAccess.Unlock()
+	if s.writeShutdown.Load() {
+		buffer.Release()
+		return net.ErrClosed
+	}
 	return s.writeBufferLocked(buffer)
 }
 
@@ -324,6 +334,45 @@ func (s *stream) writeBufferLocked(buffer *buf.Buffer) error {
 	return s.session.write(s, buffer, &s.writeDeadline)
 }
 
+// CloseWrite shuts the writing direction down and keeps the reading direction open,
+// which is what a proxied TCP connection needs when its upload copy reaches EOF while
+// the peer's response is still on the way.
+//
+// The FIN already exists in the protocol as the end-of-stream mark, so no new frame or
+// field is introduced. A peer that advertised halfCloseVersion reads the first FIN as
+// "this side sends no more data" and a repeated FIN as "this stream is finished here";
+// the capability is negotiated in the existing settings frame. A legacy peer removes the
+// whole stream on FIN and never answers one, so keeping the read side open against it
+// would park that side forever: for a legacy peer CloseWrite degrades to the previous
+// behaviour, a full close.
+//
+// The call is idempotent: only the first one puts a FIN on the wire.
+func (s *stream) CloseWrite() error {
+	select {
+	case <-s.done:
+		return nil
+	default:
+	}
+	// The settings frame is what tells the peer the stream exists, and the peer's own
+	// settings are what tell this side whether half-close is understood. Both directions
+	// have to be on the wire before the FIN, and the server's answer is read
+	// asynchronously, so negotiate after the handshake and before the shutdown.
+	err := s.handshake(&s.writeDeadline)
+	if err != nil {
+		s.Close()
+		return err
+	}
+	if !s.session.waitPeerHalfClose(s) {
+		return s.Close()
+	}
+	s.writeAccess.Lock()
+	defer s.writeAccess.Unlock()
+	if !s.writeShutdown.CompareAndSwap(false, true) {
+		return nil
+	}
+	return s.session.writeFrame(commandFIN, s.id, nil)
+}
+
 func (s *stream) Close() error {
 	closing := s.closeLocally(net.ErrClosed)
 	s.discardRead(net.ErrClosed)
@@ -332,14 +381,75 @@ func (s *stream) Close() error {
 	}
 	if s.handshakeAccess.TryLock() {
 		defer s.handshakeAccess.Unlock()
-		return s.session.finishStream(s.id, s.handshakeDone.Load())
+		return s.closeLocked()
 	}
 	go func() {
 		s.handshakeAccess.Lock()
 		defer s.handshakeAccess.Unlock()
-		s.session.finishStream(s.id, s.handshakeDone.Load())
+		s.closeLocked()
 	}()
 	return nil
+}
+
+// closeLocked finishes a full close and must be called with handshakeAccess held, so it
+// cannot race the request frame or the peer's first view of the stream.
+//
+// For a legacy peer one FIN still means "stream closed" and that is all there is to say.
+// For a half-close-aware peer the FINs are told apart by repetition: the first one is
+// the write shutdown, and a second one is the full-close notification. That second frame
+// is what tells a peer which is still writing that this side is gone; without it the
+// peer would keep writing a stream nobody reads.
+func (s *stream) closeLocked() error {
+	if !s.handshakeDone.Load() {
+		// The peer never learned this stream, so there is nothing to notify.
+		s.session.detachStream(s.id)
+		return nil
+	}
+	if !s.session.peerHalfClose() {
+		return s.session.finishStream(s.id, true)
+	}
+	s.writeAccess.Lock()
+	firstFIN := s.writeShutdown.CompareAndSwap(false, true)
+	peerFinished := s.peerFin.Load()
+	var err error
+	if firstFIN {
+		err = s.session.writeFrame(commandFIN, s.id, nil)
+	}
+	if !peerFinished {
+		// Either the peer has not sent its FIN yet (it may still be writing, so it has
+		// to be told the stream is over) or this FIN is the notification itself.
+		finErr := s.session.writeFrame(commandFIN, s.id, nil)
+		if err == nil {
+			err = finErr
+		}
+	}
+	s.writeAccess.Unlock()
+	s.session.detachStream(s.id)
+	return err
+}
+
+// closeReadByPeer applies a FIN from a half-close-aware peer. The first FIN ends the
+// reading direction only: the frames already queued stay readable and are followed by
+// EOF, while the writing direction (the reply) stays open. A second FIN means the peer
+// has finished the stream completely, so this side finishes as well.
+func (s *stream) closeReadByPeer() {
+	if s.peerFin.Swap(true) {
+		s.finishFromPeer()
+		return
+	}
+	s.endRead(io.EOF)
+	if s.writeShutdown.Load() {
+		// Both directions are shut down: neither side can send anything else.
+		s.finishFromPeer()
+	}
+}
+
+// finishFromPeer tears the local stream down after both FINs have been exchanged. No
+// frame is sent: the peer already knows both directions are closed.
+func (s *stream) finishFromPeer() {
+	s.endRead(io.EOF)
+	s.closeLocally(net.ErrClosed)
+	s.session.detachStream(s.id)
 }
 
 func (s *stream) closeByPeer() {
@@ -440,6 +550,7 @@ func (s *stream) SetDeadline(t time.Time) error {
 
 var (
 	_ N.ExtendedConn     = (*stream)(nil)
+	_ N.WriteCloser      = (*stream)(nil)
 	_ N.ReadWaiter       = (*stream)(nil)
 	_ N.EarlyReader      = (*stream)(nil)
 	_ N.EarlyWriter      = (*stream)(nil)

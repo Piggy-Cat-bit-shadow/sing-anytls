@@ -23,7 +23,15 @@ const (
 )
 
 const (
-	protocolVersion       = 2
+	// protocolVersion is the minimum peer version for the version-2 behaviours: SYNACK,
+	// the stream-open watchdog and the server-settings frame.
+	protocolVersion = 2
+	// halfCloseVersion is the settings version this implementation advertises. A peer
+	// that advertises at least this version reads FIN as a half-close and a repeated
+	// FIN as a full close (see stream.CloseWrite and stream.closeReadByPeer). The
+	// capability is negotiated through the existing settings frame, so the wire format
+	// does not change: no field, command or length is added.
+	halfCloseVersion      = 3
 	frameOverhead         = 7
 	maxFrameSize          = 0xffff
 	passwordLen           = 32
@@ -42,6 +50,11 @@ const (
 	minimumIdleSessionInterval      = 5 * time.Second
 	streamOpenTimeout               = 3 * time.Second
 	controlFrameWriteTimeout        = 5 * time.Second
+	// halfCloseNegotiationTimeout bounds how long CloseWrite waits for the peer's
+	// settings frame before it gives up and treats the peer as legacy. The frame is sent
+	// by the server as soon as it has read the client's settings, so this only fires for
+	// a peer that never sends one.
+	halfCloseNegotiationTimeout = 3 * time.Second
 )
 
 var (
