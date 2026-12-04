@@ -1,6 +1,7 @@
 package anytls
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -432,6 +433,13 @@ func (s *stream) closeLocked() error {
 	}
 	s.writeAccess.Unlock()
 	s.session.detachStream(s.id)
+	if err != nil && errors.Is(err, net.ErrClosed) {
+		// The session is already gone - the drain or the connection teardown closed it
+		// underneath this stream. There is nothing left to notify, and Close has to stay
+		// idempotent: reporting "use of closed network connection" here would turn a
+		// normal teardown race into an error the caller has to special-case.
+		return nil
+	}
 	return err
 }
 
