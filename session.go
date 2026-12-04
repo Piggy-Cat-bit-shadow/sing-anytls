@@ -432,7 +432,9 @@ func (s *session) handleSYNACK(streamID uint32, length int) error {
 	target := s.streams[streamID]
 	s.streamAccess.RUnlock()
 	if target != nil {
-		target.closeWithError(E.New("anytls: remote: ", message))
+		// A non-empty SYNACK is a rejection: the peer knows the stream, so this has to
+		// be a full close or a half-close-aware peer keeps its side of it open.
+		target.closeRejectedByPeer(E.New("anytls: remote: ", message))
 	}
 	return nil
 }

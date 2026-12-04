@@ -393,19 +393,29 @@ func (s *stream) Close() error {
 }
 
 // closeLocked finishes a full close and must be called with handshakeAccess held, so it
-// cannot race the request frame or the peer's first view of the stream.
-//
-// For a legacy peer one FIN still means "stream closed" and that is all there is to say.
-// For a half-close-aware peer the FINs are told apart by repetition: the first one is
-// the write shutdown, and a second one is the full-close notification. That second frame
-// is what tells a peer which is still writing that this side is gone; without it the
-// peer would keep writing a stream nobody reads.
+// cannot race the request frame or the peer's first view of the stream. A stream the peer
+// never learned is only detached; anything else gets the full-close FINs.
 func (s *stream) closeLocked() error {
 	if !s.handshakeDone.Load() {
 		// The peer never learned this stream, so there is nothing to notify.
 		s.session.detachStream(s.id)
 		return nil
 	}
+	return s.writeFullCloseLocked()
+}
+
+// writeFullCloseLocked puts the full close of a stream the peer already knows on the wire
+// and removes it from the session. The caller must have closed the stream locally and be
+// sure the peer has seen the stream: Close calls it under handshakeAccess after the
+// request frame, and the SYNACK rejection path calls it once the peer has answered that
+// frame.
+//
+// For a legacy peer one FIN still means "stream closed" and that is all there is to say.
+// For a half-close-aware peer the FINs are told apart by repetition: the first one is
+// the write shutdown, and a second one is the full-close notification. That second frame
+// is what tells a peer which is still writing that this side is gone; without it the
+// peer would keep writing a stream nobody reads.
+func (s *stream) writeFullCloseLocked() error {
 	if s.session.peerVersionKnown() && !s.session.peerHalfClose() {
 		// A peer that settled its settings below halfCloseVersion is legacy: one FIN
 		// closes the whole stream there and a second one would name a stream it already
@@ -481,6 +491,29 @@ func (s *stream) closeWithError(err error) {
 		s.session.finishStream(s.id, s.handshakeDone.Load())
 	}
 	s.endRead(err)
+}
+
+// closeRejectedByPeer finishes a stream the peer refused with a non-empty SYNACK. The
+// peer has already answered the stream's SYN, so it knows the stream and the single FIN
+// that closeWithError writes would only end this side's writing direction there: a
+// half-close-aware peer would keep a stream this side already dropped until it gets the
+// notification FIN. Finishing therefore goes through the full close. A legacy peer still
+// gets the one FIN it understands, and a session teardown still falls back to
+// closeWithError, which writes no frame at all.
+//
+// The frames are written off the read loop: the caller is the frame dispatcher, which
+// must not park behind a congested session writer.
+func (s *stream) closeRejectedByPeer(err error) {
+	if !s.closeLocally(err) {
+		s.endRead(err)
+		return
+	}
+	s.endRead(err)
+	go func() {
+		s.handshakeAccess.Lock()
+		defer s.handshakeAccess.Unlock()
+		_ = s.writeFullCloseLocked()
+	}()
 }
 
 func (s *stream) closeLocally(err error) bool {
