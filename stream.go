@@ -405,9 +405,16 @@ func (s *stream) closeLocked() error {
 		s.session.detachStream(s.id)
 		return nil
 	}
-	if !s.session.peerHalfClose() {
+	if s.session.peerVersionKnown() && !s.session.peerHalfClose() {
+		// A peer that settled its settings below halfCloseVersion is legacy: one FIN
+		// closes the whole stream there and a second one would name a stream it already
+		// removed.
 		return s.session.finishStream(s.id, true)
 	}
+	// Half-close-aware peer, or one whose settings have not been read yet. The
+	// unknown case cannot wait here - Close is the path that unblocks everything - so it
+	// sends the notification a half-close-aware peer needs, which a legacy peer ignores:
+	// its second FIN names a stream the first one already removed.
 	s.writeAccess.Lock()
 	firstFIN := s.writeShutdown.CompareAndSwap(false, true)
 	peerFinished := s.peerFin.Load()

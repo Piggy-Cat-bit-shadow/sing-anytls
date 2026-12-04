@@ -231,6 +231,18 @@ func (s *session) peerHalfClose() bool {
 	return s.peerVersion.Load() >= halfCloseVersion
 }
 
+// peerVersionKnown reports whether the peer's settings have been processed. Until then
+// peerVersion says nothing about the peer: a FIN sent before that point may still meet a
+// legacy peer or a half-close-aware one.
+func (s *session) peerVersionKnown() bool {
+	select {
+	case <-s.peerVersionReady:
+		return true
+	default:
+		return false
+	}
+}
+
 // waitPeerHalfClose waits for the peer's settings to be processed and reports whether it
 // advertised half-close support. A stream can carry data before the server's settings
 // frame has been read, so this is what keeps CloseWrite from guessing; a peer that never

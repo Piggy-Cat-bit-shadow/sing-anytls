@@ -389,16 +389,19 @@ func TestCloseWithoutCloseWriteNotifiesFullClose(t *testing.T) {
 
 // A legacy peer must keep seeing exactly one FIN per stream close: the repeated FIN is
 // part of the negotiated extension and must never leak to a peer that did not advertise
-// it.
-func TestCloseAgainstLegacyPeerSendsSingleFIN(t *testing.T) {
+// it. CloseWrite is the path that settles the version first, so this is where the legacy
+// degradation is observable on the wire.
+func TestCloseWriteAgainstLegacyPeerSendsSingleFIN(t *testing.T) {
 	t.Parallel()
 	server, peer := startRecordingPeer(t, testProtocolVersion)
 	client := newClient(t, server)
 	conn, err := client.DialContext(context.Background(), M.ParseSocksaddr("example.com:443"))
 	require.NoError(t, err)
+	halfClose, isHalfCloser := conn.(halfCloser)
+	require.True(t, isHalfCloser, "anytls stream does not expose CloseWrite")
 	_, err = conn.Write([]byte("payload"))
 	require.NoError(t, err)
-	require.NoError(t, conn.Close())
+	require.NoError(t, halfClose.CloseWrite())
 	require.Eventually(t, func() bool { return peer.finCount() == 1 }, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(100 * time.Millisecond)
 	require.Equal(t, 1, peer.finCount(), "the full-close extension leaked to a legacy peer")
