@@ -367,11 +367,22 @@ func (s *stream) CloseWrite() error {
 		return s.Close()
 	}
 	s.writeAccess.Lock()
-	defer s.writeAccess.Unlock()
 	if !s.writeShutdown.CompareAndSwap(false, true) {
+		s.writeAccess.Unlock()
 		return nil
 	}
-	return s.session.writeFrame(commandFIN, s.id, nil)
+	err = s.session.writeFrame(commandFIN, s.id, nil)
+	peerFinished := s.peerFin.Load()
+	s.writeAccess.Unlock()
+	if peerFinished {
+		// The peer already sent its FIN first. closeReadByPeer saw our write side
+		// still open then, so it could only end the read direction. Our FIN is
+		// the other half of the exchange: once it is written both directions
+		// are shut and this stream must leave the session table instead of
+		// waiting for a second peer FIN that the peer has no reason to send.
+		s.finishFromPeer()
+	}
+	return err
 }
 
 func (s *stream) Close() error {
