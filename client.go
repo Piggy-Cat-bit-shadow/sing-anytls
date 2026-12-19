@@ -79,6 +79,10 @@ type Client struct {
 	// creationWaiterHook is a test seam: called after a caller attaches to the pending creation and
 	// before it waits. Nil in production and costs one branch in that path.
 	creationWaiterHook func()
+	// creationPublishHook is a test seam called while c.access is held, after the
+	// creator clears c.pending and before it publishes the result. It lets a
+	// regression test prove Reset cannot slip into that transition.
+	creationPublishHook func()
 	// pendingWaiters is the number of callers currently attached to the in-flight creation. It is a
 	// diagnostic gauge: "one creation with 199 waiters" and "200 creations" are indistinguishable
 	// from the accept count alone under scheduler skew, and this is what tells them apart.
@@ -261,29 +265,39 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 
 			c.access.Lock()
 			superseded := c.pending != pending
-			if !superseded {
-				c.pending = nil
-			}
-			c.access.Unlock()
 			if superseded {
 				// A network change (or Close) took the pool entry away while this dial/handshake
 				// was still running. The result belongs to the old path: never publish it, and
-				// close it so a session whose readLoop already started does not linger.
+				// close it so a session whose readLoop already started does not linger. Publish
+				// the abandoned verdict while still holding c.access: Reset clears c.pending
+				// under this lock before abandoning, so there is no unlocked gap in which it
+				// can miss this creation and let the result be handed to a waiter.
+				pending.session = nil
+				pending.err = creationAbandoned
+				close(pending.done)
+				c.access.Unlock()
 				if created != nil {
 					c.removeSession(created)
 					created.Close()
 				}
-				pending.session = nil
-				pending.err = creationAbandoned
-				close(pending.done)
 				if attempt < 1 {
 					continue
 				}
 				return nil, creationAbandoned
 			}
+			// Clearing c.pending and publishing the result to waiters is one atomic
+			// critical section. Previously Reset could clear c.pending after the creator
+			// unlocked but before pending.done was closed; waiters could then observe the
+			// completed result from the abandoned generation and the creator returned a
+			// session Reset had already decided to drop.
+			c.pending = nil
+			if c.creationPublishHook != nil {
+				c.creationPublishHook()
+			}
 			pending.session = created
 			pending.err = err
 			close(pending.done)
+			c.access.Unlock()
 			return created, err
 		}
 		c.access.Unlock()
