@@ -297,6 +297,20 @@ func (s *session) idleSinceTime() time.Time {
 	return time.Unix(0, s.idleSince.Load())
 }
 
+// idleExpiryState reads emptiness (including reserved opens) and idleSince as
+// one streamAccess snapshot. A caller must not check the timestamp and the
+// stream count separately: the last Close deletes its map entry and writes the
+// fresh timestamp under the same write lock, so reading both under this RLock
+// observes either the still-active old state or the freshly idle new state.
+func (s *session) idleExpiryState(deadline time.Time) (active bool, expired bool) {
+	s.streamAccess.RLock()
+	defer s.streamAccess.RUnlock()
+	if len(s.streams) > 0 || s.pendingOpens > 0 {
+		return true, false
+	}
+	return false, s.idleSinceTime().Before(deadline)
+}
+
 // setPeerVersion records the protocol version the peer advertised and settles the
 // negotiation CloseWrite waits for. The store happens before the channel is closed so a
 // waiter that wakes on the close always observes the version.

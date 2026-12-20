@@ -761,12 +761,13 @@ func (c *Client) cleanupIdleSessions() {
 	for element := c.idleSessions.Back(); element != nil && c.idleSessions.Len() > c.minIdleSession; {
 		previous := element.Prev()
 		idle := element.Value
-		if !idle.idleSinceTime().Before(deadline) {
-			break
-		}
-		if idle.hasStreams() {
+		active, clockExpired := idle.idleExpiryState(deadline)
+		if active {
 			element = previous
 			continue
+		}
+		if !clockExpired {
+			break
 		}
 		c.idleSessions.Remove(element)
 		idle.element = nil
