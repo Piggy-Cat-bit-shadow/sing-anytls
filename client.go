@@ -105,6 +105,15 @@ type pendingCreation struct {
 
 	session *session
 	err     error
+
+	// The following fields are guarded by Client.access. interests counts callers
+	// still waiting for (or about to use) this result, including the caller that
+	// started the creation. A creator may return on its own cancellation while
+	// the shared creation continues for other waiters, so the result needs an
+	// explicit owner: the last interested caller either claims it or discards it.
+	interests int
+	claimed   bool
+	completed bool
 }
 
 // abandon detaches the creation from the pool: waiters stop waiting on done, and the creation's
@@ -178,6 +187,9 @@ func NewClient(options ClientOptions) (*Client, error) {
 }
 
 func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !destination.IsValid() {
 		return nil, E.New("anytls: invalid destination: ", destination)
 	}
@@ -233,7 +245,9 @@ func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.
 //   - The creation runs under the client's lifetime plus the FIRST caller's values (traffic class,
 //     held admission permit), never under that caller's cancellation: one caller leaving must not
 //     tear down a dial the waiters still need.
-//   - Each waiter keeps its own cancellation while waiting.
+//   - Each waiter, including the caller that started the creation, keeps its own cancellation while
+//     waiting. The work stays alive while another interested caller remains; when the last one
+//     leaves it is abandoned, and a late success with no owner is closed.
 //   - A failed creation fails every waiter with the same error and is not retried here; the next
 //     demand starts a new one. A success whose session closed before a waiter used it gets one more
 //     attempt, because the result was discarded, not refused.
@@ -243,69 +257,50 @@ func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.
 //     that arrives after the abandon is closed rather than published.
 func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		c.access.Lock()
 		if c.closed {
 			c.access.Unlock()
 			return nil, net.ErrClosed
 		}
 		pending := c.pending
-		if pending == nil {
-			pending = &pendingCreation{done: make(chan struct{}), abandoned: make(chan struct{})}
+		creator := pending == nil
+		if creator {
+			pending = &pendingCreation{
+				done:      make(chan struct{}),
+				abandoned: make(chan struct{}),
+				interests: 1,
+			}
 			c.pending = pending
-			c.access.Unlock()
-
-			createCtx, cancelCreate := c.creationContext(ctx)
-			if pending.setCancel(cancelCreate) {
-				// The generation changed between registering this creation and publishing its
-				// cancel: do not dial on the old path at all.
-				cancelCreate()
-			}
-			created, err := c.createSession(createCtx)
-			cancelCreate()
-
-			c.access.Lock()
-			superseded := c.pending != pending
-			if superseded {
-				// A network change (or Close) took the pool entry away while this dial/handshake
-				// was still running. The result belongs to the old path: never publish it, and
-				// close it so a session whose readLoop already started does not linger. Publish
-				// the abandoned verdict while still holding c.access: Reset clears c.pending
-				// under this lock before abandoning, so there is no unlocked gap in which it
-				// can miss this creation and let the result be handed to a waiter.
-				pending.session = nil
-				pending.err = creationAbandoned
-				close(pending.done)
-				c.access.Unlock()
-				if created != nil {
-					c.removeSession(created)
-					created.Close()
-				}
-				if attempt < 1 {
-					continue
-				}
-				return nil, creationAbandoned
-			}
-			// Clearing c.pending and publishing the result to waiters is one atomic
-			// critical section. Previously Reset could clear c.pending after the creator
-			// unlocked but before pending.done was closed; waiters could then observe the
-			// completed result from the abandoned generation and the creator returned a
-			// session Reset had already decided to drop.
-			c.pending = nil
-			if c.creationPublishHook != nil {
-				c.creationPublishHook()
-			}
-			pending.session = created
-			pending.err = err
-			close(pending.done)
-			c.access.Unlock()
-			return created, err
+		} else {
+			pending.interests++
 		}
 		c.access.Unlock()
 
-		c.pendingWaiters.Add(1)
-		if c.creationWaiterHook != nil {
-			c.creationWaiterHook()
+		if creator {
+			createCtx, cancelCreate := c.creationContext(ctx)
+			if pending.setCancel(cancelCreate) {
+				// The generation changed between registering this creation and publishing its
+				// cancel: do not dial on the old path at all. Publish the superseded verdict
+				// through completeCreation so waiters still observe it.
+				cancelCreate()
+				c.completeCreation(pending, nil, nil)
+			} else {
+				go func() {
+					created, err := c.createSession(createCtx)
+					cancelCreate()
+					c.completeCreation(pending, created, err)
+				}()
+			}
+		} else {
+			c.pendingWaiters.Add(1)
+			if c.creationWaiterHook != nil {
+				c.creationWaiterHook()
+			}
 		}
+
 		var (
 			shared  *session
 			waitErr error
@@ -314,7 +309,11 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 		case <-pending.done:
 			if pending.err != nil {
 				waitErr = pending.err
-			} else if pending.session != nil && !pending.session.IsClosed() {
+			} else if pending.session != nil && (creator || !pending.session.IsClosed()) {
+				// The caller that started the creation historically received the
+				// session directly and let its openStream report a close that
+				// raced publication. Keep that one-shot outcome for it; waiters
+				// still retry a result that was already closed when delivered.
 				shared = pending.session
 			}
 		case <-pending.abandoned:
@@ -322,9 +321,44 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 		case <-ctx.Done():
 			waitErr = ctx.Err()
 		}
-		c.pendingWaiters.Add(-1)
+		if !creator {
+			c.pendingWaiters.Add(-1)
+		}
 		if shared != nil {
+			c.access.Lock()
+			pending.claimed = true
+			pending.interests--
+			c.access.Unlock()
 			return shared, nil
+		}
+
+		var (
+			orphan        *session
+			abandonUnused bool
+		)
+		c.access.Lock()
+		pending.interests--
+		if pending.interests == 0 && !pending.claimed {
+			if !pending.completed && c.pending == pending {
+				// Every interested caller left before the result existed. There is
+				// nobody to hand a successful session to, so cancel the old work
+				// instead of letting it create an unreachable session.
+				c.pending = nil
+				abandonUnused = true
+			} else if pending.completed && pending.err == nil && pending.session != nil {
+				// The result completed after every waiter had chosen its own
+				// cancellation. It has no consumer and was never listed for reuse.
+				orphan = pending.session
+				pending.session = nil
+			}
+		}
+		c.access.Unlock()
+		if abandonUnused {
+			pending.abandon()
+		}
+		if orphan != nil {
+			c.removeSession(orphan)
+			orphan.Close()
 		}
 		if waitErr == creationAbandoned && attempt < 1 {
 			// The pool moved to a new generation under this waiter: retry there instead of
@@ -337,6 +371,48 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 		if attempt >= 1 {
 			return nil, net.ErrClosed
 		}
+	}
+}
+
+// completeCreation publishes one shared creation result. Clearing c.pending,
+// deciding whether anyone still owns the result, and closing done are one
+// critical section: Reset cannot slip between them. A successful session with
+// no remaining owner is closed rather than left in c.sessions without ever
+// entering the idle list.
+func (c *Client) completeCreation(pending *pendingCreation, created *session, err error) {
+	c.access.Lock()
+	if c.pending != pending {
+		// A network change (or Close) took the pool entry away while this dial/handshake
+		// was still running. The result belongs to the old path: never publish it, and
+		// close it so a session whose readLoop already started does not linger.
+		pending.completed = true
+		pending.session = nil
+		pending.err = creationAbandoned
+		close(pending.done)
+		c.access.Unlock()
+		if created != nil {
+			c.removeSession(created)
+			created.Close()
+		}
+		return
+	}
+	c.pending = nil
+	pending.completed = true
+	pending.session = created
+	pending.err = err
+	var orphan *session
+	if created != nil && err == nil && pending.interests == 0 && !pending.claimed {
+		orphan = created
+		pending.session = nil
+	}
+	if c.creationPublishHook != nil {
+		c.creationPublishHook()
+	}
+	close(pending.done)
+	c.access.Unlock()
+	if orphan != nil {
+		c.removeSession(orphan)
+		orphan.Close()
 	}
 }
 
