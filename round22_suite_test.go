@@ -138,8 +138,8 @@ func TestR22WriteDeadlineSetAfterWriteBlocks(t *testing.T) {
 		result <- err
 	}()
 	require.Eventually(t, func() bool {
-		parent.writeDeadlineAccess.Lock()
-		defer parent.writeDeadlineAccess.Unlock()
+		parent.deadlineAccess.Lock()
+		defer parent.deadlineAccess.Unlock()
 		return parent.activeDataWrite == opened
 	}, 2*time.Second, time.Millisecond, "the write never became the active socket writer")
 
@@ -167,8 +167,8 @@ func TestR22ControlFrameLockDeadlineBehindBlockedDataWriter(t *testing.T) {
 		writerDone <- err
 	}()
 	require.Eventually(t, func() bool {
-		parent.writeDeadlineAccess.Lock()
-		defer parent.writeDeadlineAccess.Unlock()
+		parent.deadlineAccess.Lock()
+		defer parent.deadlineAccess.Unlock()
 		return parent.activeDataWrite == opened
 	}, 2*time.Second, time.Millisecond, "the data writer never became active")
 

@@ -42,51 +42,51 @@ func TestR22StreamWriteDeadlineUnblocksBlockedSocketWrite(t *testing.T) {
 	}
 }
 
-// Stream IDs are a uint32 atomic. At wrap the allocator used to produce 0 and
-// then reuse a low ID even while the original long-lived stream was still in
-// the map. A new stream must not overwrite a live stream's map ownership.
-func TestR22StreamIDWrapPreservesLiveStreamOwnership(t *testing.T) {
+// AnyTLS carries no generation in a frame. Once the one-based uint32 space
+// wraps, a numeric ID must never be handed to a second live owner: a late old
+// FIN/PSH/SYNACK could not be distinguished from the new stream's frame.
+func TestR22StreamIDWrapExhaustsInsteadOfReusingLiveOwner(t *testing.T) {
 	parent, first, _ := newHalfCloseStateFixture(t)
 	parent.streamID.Store(math.MaxUint32)
 
 	second, err := parent.openStream(M.Socksaddr{Fqdn: "second.example", Port: 443})
-	require.NoError(t, err)
+	require.ErrorIs(t, err, errStreamIDExhausted)
+	require.Nil(t, second)
 	third, err := parent.openStream(M.Socksaddr{Fqdn: "third.example", Port: 443})
-	require.NoError(t, err)
-
-	require.NotEqual(t, first.id, second.id)
-	require.NotEqual(t, first.id, third.id)
-	require.NotEqual(t, second.id, third.id)
+	require.ErrorIs(t, err, errStreamIDExhausted)
+	require.Nil(t, third)
 	parent.streamAccess.RLock()
 	gotFirst := parent.streams[first.id]
-	gotSecond := parent.streams[second.id]
-	gotThird := parent.streams[third.id]
+	held := len(parent.streams)
 	parent.streamAccess.RUnlock()
-	require.Same(t, first, gotFirst, "wrapped allocation replaced the live first stream (ids %d/%d/%d)", first.id, second.id, third.id)
-	require.Same(t, second, gotSecond)
-	require.Same(t, third, gotThird)
+	require.Same(t, first, gotFirst, "exhaustion altered the live first stream")
+	require.Equal(t, 1, held)
 }
 
-// Avoiding a collision at allocation is not enough by itself: after the old
-// stream has already been removed, its concurrent/duplicate terminal callback
-// may still execute later. If IDs have wrapped and been reused in that window,
-// that stale old-generation cleanup must not delete the new stream's entry.
-func TestR22StaleOldGenerationCleanupDoesNotDeleteReusedID(t *testing.T) {
-	parent, old, _ := newHalfCloseStateFixture(t)
-	oldID := old.id
-	parent.detachStream(old)
+func TestR22StreamIDExhaustionLatchesAtLastUsableID(t *testing.T) {
+	parent, _, _ := newHalfCloseStateFixture(t)
+	parent.streamID.Store(math.MaxUint32 - 1)
+	last, err := parent.openStream(M.Socksaddr{Fqdn: "last.example", Port: 443})
+	require.NoError(t, err)
+	require.Equal(t, uint32(math.MaxUint32), last.id)
+	for attempt := 0; attempt < 2; attempt++ {
+		next, openErr := parent.openStream(M.Socksaddr{Fqdn: "none.example", Port: 443})
+		require.ErrorIs(t, openErr, errStreamIDExhausted)
+		require.Nil(t, next)
+	}
+}
 
+// Once exhausted there is no fresh numeric owner for stale old-generation
+// cleanup or late peer frames to collide with.
+func TestR22ExhaustedWrapCreatesNoReusableIDVictimForStaleCleanup(t *testing.T) {
+	parent, old, _ := newHalfCloseStateFixture(t)
+	parent.detachStream(old)
 	parent.streamID.Store(math.MaxUint32)
 	fresh, err := parent.openStream(M.Socksaddr{Fqdn: "reused-id.example", Port: 443})
-	require.NoError(t, err)
-	require.Equal(t, oldID, fresh.id, "the fixture must reuse the old numeric ID for this ABA probe")
-
-	// A duplicate/late terminal callback from the old generation.
+	require.ErrorIs(t, err, errStreamIDExhausted)
+	require.Nil(t, fresh)
 	parent.detachStream(old)
-	parent.streamAccess.RLock()
-	got := parent.streams[fresh.id]
-	parent.streamAccess.RUnlock()
-	require.Same(t, fresh, got, "stale cleanup from the old generation deleted the reused live stream")
+	require.False(t, parent.hasStreams())
 }
 
 type r22CountingConn struct {
@@ -121,6 +121,8 @@ func TestR22PaddingAggregateIsBoundedPerPacket(t *testing.T) {
 	scheme := []byte("stop=8\n0=30-30\n1=" + strings.TrimSuffix(strings.Repeat("1048576-1048576,", 16), ","))
 	require.LessOrEqual(t, len(scheme), math.MaxUint16, "the attack scheme must fit an UpdatePaddingScheme frame")
 	factory, err := newPaddingFactory(scheme)
+	require.ErrorIs(t, err, ErrPaddingScheme, "aggregate-over-bound packet must be rejected, not silently used or dropped")
+	require.Nil(t, factory)
 	if err == nil {
 		sizes := factory.GenerateRecordPayloadSizes(1)
 		aggregate := 0

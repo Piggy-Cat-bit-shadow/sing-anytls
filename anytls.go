@@ -58,10 +58,11 @@ const (
 )
 
 var (
-	ErrAuthentication  = E.New("anytls: authentication failed")
-	ErrMissingSettings = E.New("anytls: client did not send its settings")
-	ErrPaddingScheme   = E.New("anytls: invalid padding scheme")
-	ErrFallbackClosed  = E.New("anytls: fallback disabled")
+	ErrAuthentication    = E.New("anytls: authentication failed")
+	ErrMissingSettings   = E.New("anytls: client did not send its settings")
+	ErrPaddingScheme     = E.New("anytls: invalid padding scheme")
+	ErrFallbackClosed    = E.New("anytls: fallback disabled")
+	errStreamIDExhausted = E.New("anytls: stream ID space exhausted")
 )
 
 type DialOutFunc = func(ctx context.Context) (net.Conn, error)

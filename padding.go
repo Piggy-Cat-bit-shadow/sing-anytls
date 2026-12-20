@@ -14,7 +14,15 @@ import (
 
 const (
 	paddingCheckMark = -1
-	maxPaddingSize   = 1 << 20
+	// maxPaddingSize bounds both one generated record and the configured
+	// aggregate of one packet number's ranges.
+	maxPaddingSize = 1 << 20
+	// maxPaddingSchemeBudget bounds the summed configured maximum across every
+	// packet entry in one scheme. This keeps a <=65535-byte remote
+	// UpdatePaddingScheme from declaring thousands of 1MiB packets (3.3GiB for
+	// a 65521-byte scheme). It is deliberately above the 8,000,000-byte local
+	// unsendable-scheme fixture while still bounding remote resource use.
+	maxPaddingSchemeBudget = 16 * maxPaddingSize
 )
 
 var DefaultPaddingScheme = []byte(`stop=8
@@ -57,6 +65,7 @@ func newPaddingFactory(rawScheme []byte) (*paddingFactory, error) {
 		stop:      uint32(stop),
 		records:   make(map[uint32][]paddingRange),
 	}
+	schemeMax := 0
 	for key, value := range scheme {
 		packet, parseErr := strconv.ParseUint(key, 10, 32)
 		if parseErr != nil || strconv.FormatUint(packet, 10) != key {
@@ -64,7 +73,6 @@ func newPaddingFactory(rawScheme []byte) (*paddingFactory, error) {
 		}
 		var ranges []paddingRange
 		totalMax := 0
-		oversized := false
 		for item := range strings.SplitSeq(value, ",") {
 			if item == "c" {
 				ranges = append(ranges, paddingRange{minSize: paddingCheckMark})
@@ -88,22 +96,20 @@ func newPaddingFactory(rawScheme []byte) (*paddingFactory, error) {
 			if minSize <= 0 || maxSize > maxPaddingSize {
 				continue
 			}
-			// maxPaddingSize bounds each record. Bound their aggregate as well:
-			// a sub-64KiB scheme update can otherwise list thousands of 1MiB
-			// records and turn one tiny Write into gigabytes of padding and
-			// proportional allocations. A malformed oversized packet entry is
-			// ignored as a whole, just like its other invalid ranges.
+			// maxPaddingSize bounds each record and their per-packet aggregate.
+			// Reject rather than silently dropping an otherwise valid packet
+			// definition when its ranges exceed that aggregate.
 			if maxSize > maxPaddingSize-totalMax {
-				oversized = true
-				break
+				return nil, E.Extend(ErrPaddingScheme, "packet ", key, " padding aggregate exceeds ", maxPaddingSize)
 			}
 			totalMax += maxSize
 			ranges = append(ranges, paddingRange{minSize: minSize, maxSize: maxSize})
 		}
-		if oversized {
-			continue
-		}
 		if len(ranges) > 0 {
+			if totalMax > maxPaddingSchemeBudget-schemeMax {
+				return nil, E.Extend(ErrPaddingScheme, "padding scheme aggregate exceeds ", maxPaddingSchemeBudget)
+			}
+			schemeMax += totalMax
 			factory.records[uint32(packet)] = ranges
 		}
 	}

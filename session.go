@@ -34,17 +34,25 @@ type session struct {
 	sendPadding bool
 	packetCount uint32
 
-	// writeDeadlineAccess protects the active data writer and its per-stream
-	// deadline handoff. Session.writeAccess serializes writers; this lock also
-	// lets SetWriteDeadline update the socket deadline of an already blocked
-	// data write without affecting a control frame or another stream.
-	writeDeadlineAccess sync.Mutex
+	// deadlineAccess protects the active socket writer and the per-stream
+	// absolute read/write deadline handoff. Session.writeAccess serializes
+	// writers; this lock lets a matching SetRead/WriteDeadline update the socket
+	// deadline of an already blocked operation without affecting a control
+	// frame, another stream, or the opposite direction of the same stream.
+	deadlineAccess      sync.Mutex
 	activeDataWrite     *stream
+	activeDataWriteKind streamDeadlineKind
 
 	streamAccess sync.RWMutex
 	streams      map[uint32]*stream
 	streamID     atomic.Uint32
-	peerVersion  atomic.Uint32
+	// streamIDsExhausted is set once the monotonic uint32 ID space has been
+	// consumed. IDs are never reused in a session: AnyTLS has no generation
+	// field on the wire, so a late old FIN/PSH/SYNACK with a reused numeric ID
+	// is indistinguishable from a frame for the new owner. Guarded by
+	// streamAccess.
+	streamIDsExhausted bool
+	peerVersion        atomic.Uint32
 	// peerVersionReady is closed once the peer's settings have been processed, whatever
 	// version they carried: after that point peerVersion (0 for a legacy or malformed
 	// peer) is the final answer. CloseWrite waits on it because a stream can be written
@@ -175,37 +183,43 @@ func (s *session) openStream(destination M.Socksaddr) (*stream, error) {
 	if s.IsClosed() {
 		return nil, net.ErrClosed
 	}
-	// IDs are one-based (zero is the control-frame stream ID). The uint32
-	// counter deliberately wraps, but a wrapped value must never overwrite a
-	// live stream: FIN/PSH/close then operate on the wrong owner. There are
-	// len(streams) occupied nonzero IDs, so trying one more nonzero candidate
-	// than that is sufficient to find a free ID or prove exhaustion.
-	for attempts := 0; attempts <= len(s.streams); {
-		streamID := s.streamID.Add(1)
-		if streamID == 0 {
-			continue
-		}
-		attempts++
-		if _, loaded := s.streams[streamID]; loaded {
-			continue
-		}
-		opened := newStream(streamID, s)
-		opened.destination = destination
-		s.streams[streamID] = opened
-		return opened, nil
+	if s.streamIDsExhausted {
+		return nil, errStreamIDExhausted
 	}
-	return nil, E.New("anytls: stream IDs exhausted")
+	streamID := s.streamID.Add(1)
+	if streamID == 0 {
+		// Zero is the session/control frame ID and the uint32 space has wrapped.
+		// Retire the session's allocator instead of returning to low IDs whose
+		// previous owner may still have frames in flight. The caller closes this
+		// exhausted session (DialContext does so for both idle and fresh paths)
+		// and a subsequent demand creates a new TCP/TLS session with a new ID
+		// space, so no old-generation frame can match a new owner.
+		s.streamIDsExhausted = true
+		return nil, errStreamIDExhausted
+	}
+	if _, loaded := s.streams[streamID]; loaded {
+		// With monotonic one-time allocation this can only mean the allocator
+		// state was externally corrupted. Never overwrite/lookup-collide a live
+		// owner; refuse further allocation on this session.
+		s.streamIDsExhausted = true
+		return nil, errStreamIDExhausted
+	}
+	opened := newStream(streamID, s)
+	opened.destination = destination
+	s.streams[streamID] = opened
+	return opened, nil
 }
 
 func (s *session) finishStream(target *stream, notify bool) error {
 	streamID := target.id
 	s.streamAccess.Lock()
-	if s.streams[streamID] == target {
+	owned := s.streams[streamID] == target
+	if owned {
 		delete(s.streams, streamID)
 	}
 	s.streamAccess.Unlock()
 	var err error
-	if notify && !s.IsClosed() {
+	if notify && owned && !s.IsClosed() {
 		err = s.writeFrame(commandFIN, streamID, nil)
 	}
 	if s.client != nil && !s.IsClosed() {
@@ -638,7 +652,7 @@ func (s *session) write(target *stream, buffer *buf.Buffer, limit *pipe.Deadline
 		buffer.Release()
 		return err
 	}
-	s.beginDataWriteLocked(target)
+	s.beginDataWriteLocked(target, streamDeadlineWrite)
 	err = s.writeLocked(buffer)
 	s.endDataWriteLocked(target)
 	s.unlockWrite()
@@ -651,14 +665,14 @@ func (s *session) write(target *stream, buffer *buf.Buffer, limit *pipe.Deadline
 // sing-anytls 0.0.13 Session.OpenStream writes cmdSYN as its own padded record and
 // Client.CreateProxy writes the destination without any payload as the next one; only on
 // a new session are both still buffered behind the settings frame and flushed as one record.
-func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.Deadline) error {
+func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.Deadline, kind streamDeadlineKind) error {
 	err := s.lockWriteUntil(target, limit)
 	if err != nil {
 		request.Release()
 		return err
 	}
 	s.armOpenTimeout(target.id)
-	s.beginDataWriteLocked(target)
+	s.beginDataWriteLocked(target, kind)
 	if s.pending != nil {
 		err = s.writeLocked(request)
 	} else {
@@ -676,40 +690,59 @@ func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.
 	return err
 }
 
-// beginDataWriteLocked applies the current stream's absolute write deadline to
-// the shared socket before a data/request frame starts. The caller holds
-// session.writeAccess. SetWriteDeadline may update the socket concurrently
-// while this write is blocked; endDataWriteLocked clears it before releasing
-// the writer role so control frames keep their own independent deadline.
-func (s *session) beginDataWriteLocked(target *stream) {
-	s.writeDeadlineAccess.Lock()
+// beginDataWriteLocked applies the deadline of the operation that initiated
+// this socket write: Write uses the stream's write deadline, while a lazy
+// handshake initiated by Read uses the read deadline. The caller holds
+// session.writeAccess. A matching SetRead/WriteDeadline may update the socket
+// concurrently while blocked; endDataWriteLocked clears it before releasing the
+// writer role so control frames keep their own independent deadline.
+func (s *session) beginDataWriteLocked(target *stream, kind streamDeadlineKind) {
+	s.deadlineAccess.Lock()
 	s.activeDataWrite = target
+	s.activeDataWriteKind = kind
 	deadline := target.writeDeadlineValue
+	if kind == streamDeadlineRead {
+		deadline = target.readDeadlineValue
+	}
 	if deadline.IsZero() {
 		_ = s.conn.SetWriteDeadline(time.Time{})
 	} else {
 		_ = s.conn.SetWriteDeadline(deadline)
 	}
-	s.writeDeadlineAccess.Unlock()
+	s.deadlineAccess.Unlock()
 }
 
 func (s *session) endDataWriteLocked(target *stream) {
-	s.writeDeadlineAccess.Lock()
+	s.deadlineAccess.Lock()
 	if s.activeDataWrite == target {
 		s.activeDataWrite = nil
+		s.activeDataWriteKind = streamDeadlineWrite
 	}
 	_ = s.conn.SetWriteDeadline(time.Time{})
-	s.writeDeadlineAccess.Unlock()
+	s.deadlineAccess.Unlock()
 }
 
 func (s *session) setStreamWriteDeadline(target *stream, deadline time.Time) {
-	s.writeDeadlineAccess.Lock()
+	s.deadlineAccess.Lock()
 	target.writeDeadlineValue = deadline
 	target.writeDeadline.Set(deadline)
-	if s.activeDataWrite == target {
+	if s.activeDataWrite == target && s.activeDataWriteKind == streamDeadlineWrite {
 		_ = s.conn.SetWriteDeadline(deadline)
 	}
-	s.writeDeadlineAccess.Unlock()
+	s.deadlineAccess.Unlock()
+}
+
+func (s *session) setStreamReadDeadline(target *stream, deadline time.Time) {
+	s.deadlineAccess.Lock()
+	target.readDeadlineValue = deadline
+	target.readDeadline.Set(deadline)
+	if s.activeDataWrite == target && s.activeDataWriteKind == streamDeadlineRead {
+		// A Read-triggered lazy handshake is the one read-path operation that
+		// writes to the shared socket. Only that operation follows readDeadline;
+		// data writes and control frames on the same session do not.
+		_ = s.conn.SetWriteDeadline(deadline)
+	}
+	s.deadlineAccess.Unlock()
 }
 
 func (s *session) writeData(target *stream, data []byte) (int, error) {

@@ -31,11 +31,13 @@ type stream struct {
 	readErr         error
 	readWaitOptions common.TypedValue[N.ReadWaitOptions]
 
-	readDeadline  pipe.Deadline
-	writeDeadline pipe.Deadline
-	// writeDeadlineValue is the absolute form of writeDeadline, guarded by
-	// session.writeDeadlineAccess. The pipe.Deadline wakes a caller waiting for
-	// writeAccess; this value is applied to the socket's own write deadline.
+	readDeadline      pipe.Deadline
+	readDeadlineValue time.Time
+	writeDeadline     pipe.Deadline
+	// writeDeadlineValue/readDeadlineValue are the absolute forms, guarded by
+	// session.deadlineAccess. The pipe.Deadline wakes a caller waiting for
+	// writeAccess; the matching value is applied to the socket write deadline
+	// for that operation only (data write, or Read-initiated lazy handshake).
 	writeDeadlineValue time.Time
 
 	writeAccess     sync.Mutex
@@ -49,6 +51,13 @@ type stream struct {
 	closeErr   error
 	done       chan struct{}
 }
+
+type streamDeadlineKind uint8
+
+const (
+	streamDeadlineWrite streamDeadlineKind = iota
+	streamDeadlineRead
+)
 
 func newStream(id uint32, parent *session) *stream {
 	created := &stream{
@@ -155,16 +164,16 @@ func (s *stream) discardRead(err error) {
 	}
 }
 
-func (s *stream) handshake(limit *pipe.Deadline) error {
+func (s *stream) handshake(limit *pipe.Deadline, kind streamDeadlineKind) error {
 	if s.handshakeDone.Load() {
 		return nil
 	}
 	s.handshakeAccess.Lock()
 	defer s.handshakeAccess.Unlock()
-	return s.writeRequestLocked(limit)
+	return s.writeRequestLocked(limit, kind)
 }
 
-func (s *stream) writeRequestLocked(limit *pipe.Deadline) error {
+func (s *stream) writeRequestLocked(limit *pipe.Deadline, kind streamDeadlineKind) error {
 	if s.handshakeDone.Load() {
 		return nil
 	}
@@ -183,7 +192,7 @@ func (s *stream) writeRequestLocked(limit *pipe.Deadline) error {
 		request.Release()
 		return err
 	}
-	err = s.session.writeRequest(s, request, limit)
+	err = s.session.writeRequest(s, request, limit, kind)
 	if err != nil {
 		return err
 	}
@@ -229,7 +238,7 @@ func (s *stream) keepReadLocked(buffer *buf.Buffer) {
 }
 
 func (s *stream) Read(p []byte) (int, error) {
-	err := s.handshake(&s.readDeadline)
+	err := s.handshake(&s.readDeadline, streamDeadlineRead)
 	if err != nil {
 		return 0, err
 	}
@@ -248,7 +257,7 @@ func (s *stream) Read(p []byte) (int, error) {
 }
 
 func (s *stream) ReadBuffer(buffer *buf.Buffer) error {
-	err := s.handshake(&s.readDeadline)
+	err := s.handshake(&s.readDeadline, streamDeadlineRead)
 	if err != nil {
 		return err
 	}
@@ -272,7 +281,7 @@ func (s *stream) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool)
 }
 
 func (s *stream) WaitReadBuffer() (*buf.Buffer, error) {
-	err := s.handshake(&s.readDeadline)
+	err := s.handshake(&s.readDeadline, streamDeadlineRead)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +301,7 @@ func (s *stream) Write(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	err = s.handshake(&s.writeDeadline)
+	err = s.handshake(&s.writeDeadline, streamDeadlineWrite)
 	if err != nil {
 		return 0, err
 	}
@@ -311,7 +320,7 @@ func (s *stream) WriteBuffer(buffer *buf.Buffer) error {
 		buffer.Release()
 		return err
 	}
-	err = s.handshake(&s.writeDeadline)
+	err = s.handshake(&s.writeDeadline, streamDeadlineWrite)
 	if err != nil {
 		buffer.Release()
 		return err
@@ -362,7 +371,7 @@ func (s *stream) CloseWrite() error {
 	// settings are what tell this side whether half-close is understood. Both directions
 	// have to be on the wire before the FIN, and the server's answer is read
 	// asynchronously, so negotiate after the handshake and before the shutdown.
-	err := s.handshake(&s.writeDeadline)
+	err := s.handshake(&s.writeDeadline, streamDeadlineWrite)
 	if err != nil {
 		s.Close()
 		return err
@@ -596,7 +605,7 @@ func (s *stream) RemoteAddr() net.Addr {
 }
 
 func (s *stream) SetReadDeadline(t time.Time) error {
-	s.readDeadline.Set(t)
+	s.session.setStreamReadDeadline(s, t)
 	return nil
 }
 
@@ -606,7 +615,7 @@ func (s *stream) SetWriteDeadline(t time.Time) error {
 }
 
 func (s *stream) SetDeadline(t time.Time) error {
-	s.readDeadline.Set(t)
+	s.session.setStreamReadDeadline(s, t)
 	return s.SetWriteDeadline(t)
 }
 
