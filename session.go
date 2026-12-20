@@ -197,9 +197,12 @@ func (s *session) openStream(destination M.Socksaddr) (*stream, error) {
 	return nil, E.New("anytls: stream IDs exhausted")
 }
 
-func (s *session) finishStream(streamID uint32, notify bool) error {
+func (s *session) finishStream(target *stream, notify bool) error {
+	streamID := target.id
 	s.streamAccess.Lock()
-	delete(s.streams, streamID)
+	if s.streams[streamID] == target {
+		delete(s.streams, streamID)
+	}
 	s.streamAccess.Unlock()
 	var err error
 	if notify && !s.IsClosed() {
@@ -214,9 +217,12 @@ func (s *session) finishStream(streamID uint32, notify bool) error {
 // detachStream removes a stream that has nothing left to send from the session, without
 // writing a frame: a caller that has already completed the FIN exchange has nothing to
 // tell the peer, and one that never handshook never had a peer-side stream at all.
-func (s *session) detachStream(streamID uint32) {
+func (s *session) detachStream(target *stream) {
+	streamID := target.id
 	s.streamAccess.Lock()
-	delete(s.streams, streamID)
+	if s.streams[streamID] == target {
+		delete(s.streams, streamID)
+	}
 	s.streamAccess.Unlock()
 	if s.client != nil && !s.IsClosed() {
 		s.client.releaseSession(s)

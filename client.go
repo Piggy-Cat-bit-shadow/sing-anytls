@@ -485,6 +485,13 @@ func (c *Client) createSessionDirect(ctx context.Context) (*session, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		// The dial/admission callback may have ignored cancellation and
+		// returned a live connection after Reset abandoned this creation.
+		// Do not spend a prologue write/read-loop on the old generation.
+		conn.Close()
+		return nil, err
+	}
 	paddingLen := c.padding.Load().GenerateHandshakePaddingSize()
 	request := buf.NewSize(passwordLen + 2 + paddingLen)
 	common.Must1(request.Write(c.password[:]))
@@ -501,6 +508,10 @@ func (c *Client) createSessionDirect(ctx context.Context) (*session, error) {
 		return nil, E.Cause(err, "anytls: write request")
 	}
 	conn.SetWriteDeadline(time.Time{})
+	if err := ctx.Err(); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	created := newClientSession(c, conn)
 	c.access.Lock()
 	if c.closed {

@@ -413,7 +413,7 @@ func (s *stream) Close() error {
 func (s *stream) closeLocked() error {
 	if !s.handshakeDone.Load() {
 		// The peer never learned this stream, so there is nothing to notify.
-		s.session.detachStream(s.id)
+		s.session.detachStream(s)
 		return nil
 	}
 	return s.writeFullCloseLocked()
@@ -435,7 +435,7 @@ func (s *stream) writeFullCloseLocked() error {
 		// A peer that settled its settings below halfCloseVersion is legacy: one FIN
 		// closes the whole stream there and a second one would name a stream it already
 		// removed.
-		return s.session.finishStream(s.id, true)
+		return s.session.finishStream(s, true)
 	}
 	// Half-close-aware peer, or one whose settings have not been read yet. The
 	// unknown case cannot wait here - Close is the path that unblocks everything - so it
@@ -457,7 +457,7 @@ func (s *stream) writeFullCloseLocked() error {
 		}
 	}
 	s.writeAccess.Unlock()
-	s.session.detachStream(s.id)
+	s.session.detachStream(s)
 	if err != nil && errors.Is(err, net.ErrClosed) {
 		// The session is already gone - the drain or the connection teardown closed it
 		// underneath this stream. There is nothing left to notify, and Close has to stay
@@ -489,12 +489,12 @@ func (s *stream) closeReadByPeer() {
 func (s *stream) finishFromPeer() {
 	s.endRead(io.EOF)
 	s.closeLocally(net.ErrClosed)
-	s.session.detachStream(s.id)
+	s.session.detachStream(s)
 }
 
 func (s *stream) closeByPeer() {
 	if s.closeLocally(net.ErrClosed) {
-		s.session.finishStream(s.id, false)
+		s.session.finishStream(s, false)
 	}
 	s.endRead(io.EOF)
 }
@@ -503,7 +503,7 @@ func (s *stream) closeByPeer() {
 // writes cmdFIN; only a peer-sent FIN and a session teardown skip the notification.
 func (s *stream) closeWithError(err error) {
 	if s.closeLocally(err) {
-		s.session.finishStream(s.id, s.handshakeDone.Load())
+		s.session.finishStream(s, s.handshakeDone.Load())
 	}
 	s.endRead(err)
 }

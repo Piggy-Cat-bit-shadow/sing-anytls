@@ -1,6 +1,7 @@
 package anytls
 
 import (
+	"context"
 	"io"
 	"math"
 	"net"
@@ -66,9 +67,32 @@ func TestR22StreamIDWrapPreservesLiveStreamOwnership(t *testing.T) {
 	require.Same(t, third, gotThird)
 }
 
+// Avoiding a collision at allocation is not enough by itself: after the old
+// stream has already been removed, its concurrent/duplicate terminal callback
+// may still execute later. If IDs have wrapped and been reused in that window,
+// that stale old-generation cleanup must not delete the new stream's entry.
+func TestR22StaleOldGenerationCleanupDoesNotDeleteReusedID(t *testing.T) {
+	parent, old, _ := newHalfCloseStateFixture(t)
+	oldID := old.id
+	parent.detachStream(old)
+
+	parent.streamID.Store(math.MaxUint32)
+	fresh, err := parent.openStream(M.Socksaddr{Fqdn: "reused-id.example", Port: 443})
+	require.NoError(t, err)
+	require.Equal(t, oldID, fresh.id, "the fixture must reuse the old numeric ID for this ABA probe")
+
+	// A duplicate/late terminal callback from the old generation.
+	parent.detachStream(old)
+	parent.streamAccess.RLock()
+	got := parent.streams[fresh.id]
+	parent.streamAccess.RUnlock()
+	require.Same(t, fresh, got, "stale cleanup from the old generation deleted the reused live stream")
+}
+
 type r22CountingConn struct {
 	writes atomic.Int64
 	bytes  atomic.Int64
+	closed atomic.Bool
 }
 
 type r22Addr string
@@ -82,7 +106,7 @@ func (c *r22CountingConn) Write(p []byte) (int, error) {
 	c.bytes.Add(int64(len(p)))
 	return len(p), nil
 }
-func (c *r22CountingConn) Close() error                     { return nil }
+func (c *r22CountingConn) Close() error                     { c.closed.Store(true); return nil }
 func (c *r22CountingConn) LocalAddr() net.Addr              { return r22Addr("local") }
 func (c *r22CountingConn) RemoteAddr() net.Addr             { return r22Addr("remote") }
 func (c *r22CountingConn) SetDeadline(time.Time) error      { return nil }
@@ -124,4 +148,49 @@ func TestR22PaddingAggregateIsBoundedPerPacket(t *testing.T) {
 		require.LessOrEqual(t, aggregate, maxPaddingSize,
 			"one packet's configured padding aggregate is unbounded (%d bytes from %d scheme bytes)", aggregate, len(scheme))
 	}
+}
+
+// A DialOut that ignores cancellation can return a live connection after its
+// creation was abandoned/cancelled. It must not proceed to write the AnyTLS
+// prologue or register a read-loop/session for that old generation.
+func TestR22LateDialResultAfterCancelDoesNotWritePrologue(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	conn := &r22CountingConn{}
+	client, err := NewClient(ClientOptions{
+		Password: "round22-late-prologue",
+		DialOut: func(context.Context) (net.Conn, error) {
+			close(entered)
+			<-release
+			return conn, nil
+		},
+	})
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		opened, dialErr := client.DialContext(ctx, r21Destination())
+		if opened != nil {
+			_ = opened.Close()
+		}
+		result <- dialErr
+	}()
+	select {
+	case <-entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dial never started")
+	}
+	cancel()
+	select {
+	case dialErr := <-result:
+		require.ErrorIs(t, dialErr, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("the cancelled creator did not return")
+	}
+	close(release)
+	require.Eventually(t, conn.closed.Load, 2*time.Second, time.Millisecond,
+		"the late old-generation connection was not closed")
+	require.Zero(t, conn.writes.Load(), "the late abandoned connection was still written to as a live AnyTLS session")
 }
