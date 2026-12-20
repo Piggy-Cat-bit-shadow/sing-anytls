@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -152,6 +153,45 @@ func TestR22WriteDeadlineSetAfterWriteBlocks(t *testing.T) {
 	case <-time.After(600 * time.Millisecond):
 		_ = peer.Close()
 		t.Fatal("SetWriteDeadline did not update the socket deadline of an already blocked data write")
+	}
+}
+
+// A data writer with no deadline may hold session.writeAccess indefinitely.
+// A control frame must still bound its wait for that lock with
+// controlFrameWriteTimeout and tear the session down, waking the data writer.
+func TestR22ControlFrameLockDeadlineBehindBlockedDataWriter(t *testing.T) {
+	parent, opened, _ := newHalfCloseStateFixture(t)
+	writerDone := make(chan error, 1)
+	go func() {
+		_, err := opened.Write([]byte("data-writer-without-deadline"))
+		writerDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		parent.writeDeadlineAccess.Lock()
+		defer parent.writeDeadlineAccess.Unlock()
+		return parent.activeDataWrite == opened
+	}, 2*time.Second, time.Millisecond, "the data writer never became active")
+
+	start := time.Now()
+	controlDone := make(chan error, 1)
+	go func() {
+		controlDone <- parent.writeFrame(commandHeartResponse, 0, nil)
+	}()
+	select {
+	case err := <-controlDone:
+		elapsed := time.Since(start)
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.GreaterOrEqual(t, elapsed, controlFrameWriteTimeout-100*time.Millisecond)
+		require.Less(t, elapsed, controlFrameWriteTimeout+2*time.Second)
+		require.True(t, parent.IsClosed(), "control-frame lock timeout did not close the session")
+		t.Logf("R22_CONTROL_LOCK_DEADLINE waited=%s error=%v session_closed=true", elapsed, err)
+	case <-time.After(controlFrameWriteTimeout + 3*time.Second):
+		t.Fatal("control frame stayed blocked behind an undeadlined data writer")
+	}
+	select {
+	case <-writerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("session close after control-frame lock timeout did not release the data writer")
 	}
 }
 
