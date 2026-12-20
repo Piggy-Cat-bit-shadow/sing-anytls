@@ -34,6 +34,13 @@ type session struct {
 	sendPadding bool
 	packetCount uint32
 
+	// writeDeadlineAccess protects the active data writer and its per-stream
+	// deadline handoff. Session.writeAccess serializes writers; this lock also
+	// lets SetWriteDeadline update the socket deadline of an already blocked
+	// data write without affecting a control frame or another stream.
+	writeDeadlineAccess sync.Mutex
+	activeDataWrite     *stream
+
 	streamAccess sync.RWMutex
 	streams      map[uint32]*stream
 	streamID     atomic.Uint32
@@ -163,17 +170,31 @@ func (s *session) Close() error {
 }
 
 func (s *session) openStream(destination M.Socksaddr) (*stream, error) {
-	streamID := s.streamID.Add(1)
-	opened := newStream(streamID, s)
-	opened.destination = destination
 	s.streamAccess.Lock()
+	defer s.streamAccess.Unlock()
 	if s.IsClosed() {
-		s.streamAccess.Unlock()
 		return nil, net.ErrClosed
 	}
-	s.streams[streamID] = opened
-	s.streamAccess.Unlock()
-	return opened, nil
+	// IDs are one-based (zero is the control-frame stream ID). The uint32
+	// counter deliberately wraps, but a wrapped value must never overwrite a
+	// live stream: FIN/PSH/close then operate on the wrong owner. There are
+	// len(streams) occupied nonzero IDs, so trying one more nonzero candidate
+	// than that is sufficient to find a free ID or prove exhaustion.
+	for attempts := 0; attempts <= len(s.streams); {
+		streamID := s.streamID.Add(1)
+		if streamID == 0 {
+			continue
+		}
+		attempts++
+		if _, loaded := s.streams[streamID]; loaded {
+			continue
+		}
+		opened := newStream(streamID, s)
+		opened.destination = destination
+		s.streams[streamID] = opened
+		return opened, nil
+	}
+	return nil, E.New("anytls: stream IDs exhausted")
 }
 
 func (s *session) finishStream(streamID uint32, notify bool) error {
@@ -611,7 +632,9 @@ func (s *session) write(target *stream, buffer *buf.Buffer, limit *pipe.Deadline
 		buffer.Release()
 		return err
 	}
+	s.beginDataWriteLocked(target)
 	err = s.writeLocked(buffer)
+	s.endDataWriteLocked(target)
 	s.unlockWrite()
 	if err != nil {
 		s.Close()
@@ -629,6 +652,7 @@ func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.
 		return err
 	}
 	s.armOpenTimeout(target.id)
+	s.beginDataWriteLocked(target)
 	if s.pending != nil {
 		err = s.writeLocked(request)
 	} else {
@@ -638,11 +662,48 @@ func (s *session) writeRequest(target *stream, request *buf.Buffer, limit *pipe.
 		}
 		request.Release()
 	}
+	s.endDataWriteLocked(target)
 	s.unlockWrite()
 	if err != nil {
 		s.Close()
 	}
 	return err
+}
+
+// beginDataWriteLocked applies the current stream's absolute write deadline to
+// the shared socket before a data/request frame starts. The caller holds
+// session.writeAccess. SetWriteDeadline may update the socket concurrently
+// while this write is blocked; endDataWriteLocked clears it before releasing
+// the writer role so control frames keep their own independent deadline.
+func (s *session) beginDataWriteLocked(target *stream) {
+	s.writeDeadlineAccess.Lock()
+	s.activeDataWrite = target
+	deadline := target.writeDeadlineValue
+	if deadline.IsZero() {
+		_ = s.conn.SetWriteDeadline(time.Time{})
+	} else {
+		_ = s.conn.SetWriteDeadline(deadline)
+	}
+	s.writeDeadlineAccess.Unlock()
+}
+
+func (s *session) endDataWriteLocked(target *stream) {
+	s.writeDeadlineAccess.Lock()
+	if s.activeDataWrite == target {
+		s.activeDataWrite = nil
+	}
+	_ = s.conn.SetWriteDeadline(time.Time{})
+	s.writeDeadlineAccess.Unlock()
+}
+
+func (s *session) setStreamWriteDeadline(target *stream, deadline time.Time) {
+	s.writeDeadlineAccess.Lock()
+	target.writeDeadlineValue = deadline
+	target.writeDeadline.Set(deadline)
+	if s.activeDataWrite == target {
+		_ = s.conn.SetWriteDeadline(deadline)
+	}
+	s.writeDeadlineAccess.Unlock()
 }
 
 func (s *session) writeData(target *stream, data []byte) (int, error) {

@@ -33,6 +33,10 @@ type stream struct {
 
 	readDeadline  pipe.Deadline
 	writeDeadline pipe.Deadline
+	// writeDeadlineValue is the absolute form of writeDeadline, guarded by
+	// session.writeDeadlineAccess. The pipe.Deadline wakes a caller waiting for
+	// writeAccess; this value is applied to the socket's own write deadline.
+	writeDeadlineValue time.Time
 
 	writeAccess     sync.Mutex
 	writeShutdown   atomic.Bool
@@ -597,14 +601,13 @@ func (s *stream) SetReadDeadline(t time.Time) error {
 }
 
 func (s *stream) SetWriteDeadline(t time.Time) error {
-	s.writeDeadline.Set(t)
+	s.session.setStreamWriteDeadline(s, t)
 	return nil
 }
 
 func (s *stream) SetDeadline(t time.Time) error {
 	s.readDeadline.Set(t)
-	s.writeDeadline.Set(t)
-	return nil
+	return s.SetWriteDeadline(t)
 }
 
 var (

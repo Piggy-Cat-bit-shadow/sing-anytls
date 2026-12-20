@@ -63,6 +63,8 @@ func newPaddingFactory(rawScheme []byte) (*paddingFactory, error) {
 			continue
 		}
 		var ranges []paddingRange
+		totalMax := 0
+		oversized := false
 		for item := range strings.SplitSeq(value, ",") {
 			if item == "c" {
 				ranges = append(ranges, paddingRange{minSize: paddingCheckMark})
@@ -86,7 +88,20 @@ func newPaddingFactory(rawScheme []byte) (*paddingFactory, error) {
 			if minSize <= 0 || maxSize > maxPaddingSize {
 				continue
 			}
+			// maxPaddingSize bounds each record. Bound their aggregate as well:
+			// a sub-64KiB scheme update can otherwise list thousands of 1MiB
+			// records and turn one tiny Write into gigabytes of padding and
+			// proportional allocations. A malformed oversized packet entry is
+			// ignored as a whole, just like its other invalid ranges.
+			if maxSize > maxPaddingSize-totalMax {
+				oversized = true
+				break
+			}
+			totalMax += maxSize
 			ranges = append(ranges, paddingRange{minSize: minSize, maxSize: maxSize})
+		}
+		if oversized {
+			continue
 		}
 		if len(ranges) > 0 {
 			factory.records[uint32(packet)] = ranges
