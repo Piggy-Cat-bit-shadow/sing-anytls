@@ -35,8 +35,11 @@ type ClientOptions struct {
 	IdleSessionCheckInterval time.Duration
 	IdleSessionTimeout       time.Duration
 	MinIdleSession           int
-	DisableReuse             bool
-	Logger                   logger.ContextLogger
+	// DisableReuse keeps a session out of the idle reuse pool. Streams already
+	// sharing that session remain alive until they finish; the session closes
+	// after its last active stream.
+	DisableReuse bool
+	Logger       logger.ContextLogger
 	// AdmitCreation, when set, is called exactly once per NEW session and never when an idle
 	// session is reused. It OWNS the call: it must invoke create exactly once and return its
 	// error (a hook that refuses must return its own error without calling create).
@@ -83,6 +86,10 @@ type Client struct {
 	// creator clears c.pending and before it publishes the result. It lets a
 	// regression test prove Reset cannot slip into that transition.
 	creationPublishHook func()
+	// sessionClaimHook is a test seam called after a successful shared result
+	// has reserved its stream-open slot and c.access has been released, before
+	// the claim returns to DialContext.
+	sessionClaimHook func()
 	// pendingWaiters is the number of callers currently attached to the in-flight creation. It is a
 	// diagnostic gauge: "one creation with 199 waiters" and "200 creations" are indistinguishable
 	// from the accept count alone under scheduler skew, and this is what tells them apart.
@@ -199,7 +206,7 @@ func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.
 	keepSession := keepSessionFromContext(ctx)
 	idle := c.takeIdleSession()
 	if idle != nil {
-		opened, err := idle.openStream(destination)
+		opened, err := idle.openReservedStream(destination)
 		if err == nil && !idle.IsClosed() {
 			if keepSession {
 				idle.keepOnce.Store(true)
@@ -215,7 +222,7 @@ func (c *Client) DialContext(ctx context.Context, destination M.Socksaddr) (net.
 	if err != nil {
 		return nil, err
 	}
-	opened, err := created.openStream(destination)
+	opened, err := created.openReservedStream(destination)
 	if err != nil {
 		created.Close()
 		return nil, err
@@ -326,9 +333,13 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 		}
 		if shared != nil {
 			c.access.Lock()
+			shared.reserveStreamOpen()
 			pending.claimed = true
 			pending.interests--
 			c.access.Unlock()
+			if c.sessionClaimHook != nil {
+				c.sessionClaimHook()
+			}
 			return shared, nil
 		}
 
@@ -541,16 +552,13 @@ func (c *Client) takeIdleSession() *session {
 		idle := element.Value
 		c.idleSessions.Remove(element)
 		idle.element = nil
+		idle.reserveStreamOpen()
 		return idle
 	}
 	return nil
 }
 
 func (c *Client) releaseSession(released *session) {
-	if c.disableReuse {
-		released.Close()
-		return
-	}
 	c.access.Lock()
 	if released.IsClosed() || c.closed {
 		if released.element != nil {
@@ -579,7 +587,22 @@ func (c *Client) releaseSession(released *session) {
 		c.access.Unlock()
 		return
 	}
-	if !released.hasStreams() && c.closeIdle.Load() && !keepOnce {
+	if c.disableReuse {
+		if released.element != nil {
+			c.idleSessions.Remove(released.element)
+			released.element = nil
+		}
+		if !released.hasStreams() {
+			delete(c.sessions, released)
+			c.access.Unlock()
+			released.Close()
+			return
+		}
+		c.access.Unlock()
+		return
+	}
+	hasStreams := released.hasStreams()
+	if !hasStreams && c.closeIdle.Load() && !keepOnce {
 		if released.element != nil {
 			c.idleSessions.Remove(released.element)
 			released.element = nil
@@ -590,7 +613,18 @@ func (c *Client) releaseSession(released *session) {
 		return
 	}
 	if released.element == nil {
-		released.idleSince = time.Now()
+		released.markIdleNow()
+		released.element = c.idleSessions.PushFront(released)
+		if c.idleTimer == nil {
+			c.idleTimer = time.AfterFunc(c.idleCheckInterval, c.cleanupIdleSessions)
+		}
+	} else if !hasStreams {
+		// A session can have been listed while another stream was still active
+		// (or while a claimed caller was about to open one). When the last such
+		// user finally finishes, restart its idle clock and keep the oldest-at-
+		// back list order coherent with idleSince.
+		c.idleSessions.Remove(released.element)
+		released.markIdleNow()
 		released.element = c.idleSessions.PushFront(released)
 		if c.idleTimer == nil {
 			c.idleTimer = time.AfterFunc(c.idleCheckInterval, c.cleanupIdleSessions)
@@ -727,7 +761,7 @@ func (c *Client) cleanupIdleSessions() {
 	for element := c.idleSessions.Back(); element != nil && c.idleSessions.Len() > c.minIdleSession; {
 		previous := element.Prev()
 		idle := element.Value
-		if !idle.idleSince.Before(deadline) {
+		if !idle.idleSinceTime().Before(deadline) {
 			break
 		}
 		if idle.hasStreams() {

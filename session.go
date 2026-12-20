@@ -45,6 +45,12 @@ type session struct {
 
 	streamAccess sync.RWMutex
 	streams      map[uint32]*stream
+	// pendingOpens counts callers that own a session result (either from the
+	// coalesced creation or the idle list) but have not yet executed
+	// openReservedStream. They are active demand, not idle capacity: hasStreams
+	// includes them so trim/retire/idle/reuse decisions cannot close the session
+	// in the hand-off window before the actual stream map entry exists.
+	pendingOpens int
 	streamID     atomic.Uint32
 	// streamIDsExhausted is set once the monotonic uint32 ID space has been
 	// consumed. IDs are never reused in a session: AnyTLS has no generation
@@ -76,7 +82,11 @@ type session struct {
 	source           M.Socksaddr
 	settingsReceived bool
 
-	idleSince time.Time
+	// idleSince is UnixNano of the last transition to no active streams or
+	// reserved opens. Atomic because stream removal marks it under streamAccess
+	// before releaseSession takes client.access; cleanup reads it under
+	// client.access and must not observe the previous active stream's timestamp.
+	idleSince atomic.Int64
 	element   *list.Element[*session]
 	// retired marks a session the client's RetireSuspect removed from reuse while it still carried a
 	// stream. It is guarded by the client's access lock, which is also where releaseSession decides
@@ -180,6 +190,30 @@ func (s *session) Close() error {
 func (s *session) openStream(destination M.Socksaddr) (*stream, error) {
 	s.streamAccess.Lock()
 	defer s.streamAccess.Unlock()
+	return s.openStreamLocked(destination)
+}
+
+// reserveStreamOpen records a caller's claim on this session before it releases
+// the pool lock. The matching openReservedStream consumes the reservation and
+// atomically installs the stream under the same streamAccess lock, so there is
+// no moment where hasStreams can transiently report zero for claimed demand.
+func (s *session) reserveStreamOpen() {
+	s.streamAccess.Lock()
+	s.pendingOpens++
+	s.streamAccess.Unlock()
+}
+
+func (s *session) openReservedStream(destination M.Socksaddr) (*stream, error) {
+	s.streamAccess.Lock()
+	defer s.streamAccess.Unlock()
+	if s.pendingOpens <= 0 {
+		return nil, E.New("anytls: stream open without reservation")
+	}
+	s.pendingOpens--
+	return s.openStreamLocked(destination)
+}
+
+func (s *session) openStreamLocked(destination M.Socksaddr) (*stream, error) {
 	if s.IsClosed() {
 		return nil, net.ErrClosed
 	}
@@ -216,6 +250,9 @@ func (s *session) finishStream(target *stream, notify bool) error {
 	owned := s.streams[streamID] == target
 	if owned {
 		delete(s.streams, streamID)
+		if len(s.streams) == 0 && s.pendingOpens == 0 {
+			s.markIdleNow()
+		}
 	}
 	s.streamAccess.Unlock()
 	var err error
@@ -236,6 +273,9 @@ func (s *session) detachStream(target *stream) {
 	s.streamAccess.Lock()
 	if s.streams[streamID] == target {
 		delete(s.streams, streamID)
+		if len(s.streams) == 0 && s.pendingOpens == 0 {
+			s.markIdleNow()
+		}
 	}
 	s.streamAccess.Unlock()
 	if s.client != nil && !s.IsClosed() {
@@ -246,7 +286,15 @@ func (s *session) detachStream(target *stream) {
 func (s *session) hasStreams() bool {
 	s.streamAccess.RLock()
 	defer s.streamAccess.RUnlock()
-	return len(s.streams) > 0
+	return len(s.streams) > 0 || s.pendingOpens > 0
+}
+
+func (s *session) markIdleNow() {
+	s.idleSince.Store(time.Now().UnixNano())
+}
+
+func (s *session) idleSinceTime() time.Time {
+	return time.Unix(0, s.idleSince.Load())
 }
 
 // setPeerVersion records the protocol version the peer advertised and settles the
@@ -490,6 +538,9 @@ func (s *session) handleFIN(streamID uint32, length int) error {
 		s.streamAccess.Lock()
 		target := s.streams[streamID]
 		delete(s.streams, streamID)
+		if target != nil && len(s.streams) == 0 && s.pendingOpens == 0 {
+			s.markIdleNow()
+		}
 		s.streamAccess.Unlock()
 		if target != nil {
 			target.closeByPeer()
