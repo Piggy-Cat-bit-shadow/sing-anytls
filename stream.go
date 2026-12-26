@@ -400,17 +400,21 @@ func (s *stream) CloseWrite() error {
 }
 
 func (s *stream) Close() error {
-	s.forceCloseWrite.Store(true)
+	firstForcedClose := s.forceCloseWrite.CompareAndSwap(false, true)
 	closing := s.closeLocally(net.ErrClosed)
 	s.discardRead(net.ErrClosed)
+	// A blocked Write on this stream owns writeAccess until its socket I/O
+	// returns. Explicit Close must bound that wait even if a peer full FIN
+	// already performed the first local close (closing == false): interrupt
+	// only this stream's active data write so the writer releases the mutex.
+	// Install the deadline once, by the first explicit Close: repeated Close
+	// calls must not keep replacing the timestamp the writer will observe.
+	if firstForcedClose {
+		s.session.interruptDataWrite(s)
+	}
 	if !closing {
 		return nil
 	}
-	// A blocked Write on this stream owns writeAccess until its socket I/O
-	// returns. Explicit Close must bound that wait: interrupt only this
-	// stream's active data write so the writer releases the mutex and the
-	// bounded FIN path can run (or observe the session teardown).
-	s.session.interruptDataWrite(s)
 	if s.handshakeAccess.TryLock() {
 		defer s.handshakeAccess.Unlock()
 		return s.closeLocked()
