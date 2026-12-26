@@ -333,14 +333,26 @@ func (c *Client) sessionForCreation(ctx context.Context) (*session, error) {
 		}
 		if shared != nil {
 			c.access.Lock()
-			shared.reserveStreamOpen()
-			pending.claimed = true
-			pending.interests--
-			c.access.Unlock()
-			if c.sessionClaimHook != nil {
-				c.sessionClaimHook()
+			if !creator && shared.retired {
+				// A creation that started before a RetireSuspect boundary may
+				// complete after it. The caller that started that work (and
+				// any reservation already made on the established session) is
+				// allowed to drain it, but a new waiter must not claim a
+				// retired result: fall through, release this interest, and
+				// retry on the post-boundary generation.
+				c.access.Unlock()
+				shared = nil
+				waitErr = creationAbandoned
+			} else {
+				shared.reserveStreamOpen()
+				pending.claimed = true
+				pending.interests--
+				c.access.Unlock()
+				if c.sessionClaimHook != nil {
+					c.sessionClaimHook()
+				}
+				return shared, nil
 			}
-			return shared, nil
 		}
 
 		var (
@@ -512,8 +524,21 @@ func (c *Client) createSessionDirect(ctx context.Context) (*session, error) {
 	if hasDeadline {
 		conn.SetWriteDeadline(deadline)
 	}
+	// A cancelled creation (notably Reset at a network boundary) must stop an
+	// already blocked prologue write without waiting for its original deadline.
+	// The callback writes the same socket deadline a SetWriteDeadline would;
+	// wait for a callback that already started before clearing the deadline so
+	// it cannot re-arm a stale deadline after this function resumes.
+	interruptDone := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		_ = conn.SetWriteDeadline(time.Now())
+		close(interruptDone)
+	})
 	_, err = conn.Write(request.Bytes())
 	request.Release()
+	if !stopInterrupt() {
+		<-interruptDone
+	}
 	if err != nil {
 		conn.Close()
 		return nil, E.Cause(err, "anytls: write request")

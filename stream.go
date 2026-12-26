@@ -404,6 +404,11 @@ func (s *stream) Close() error {
 	if !closing {
 		return nil
 	}
+	// A blocked Write on this stream owns writeAccess until its socket I/O
+	// returns. Closing the stream must bound that wait: interrupt only this
+	// stream's active data write so the writer releases the mutex and the
+	// bounded FIN path can run (or observe the session teardown).
+	s.session.interruptDataWrite(s)
 	if s.handshakeAccess.TryLock() {
 		defer s.handshakeAccess.Unlock()
 		return s.closeLocked()

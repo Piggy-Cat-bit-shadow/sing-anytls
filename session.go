@@ -787,6 +787,20 @@ func (s *session) endDataWriteLocked(target *stream) {
 	s.deadlineAccess.Unlock()
 }
 
+// interruptDataWrite makes a blocked socket write return promptly when the
+// stream that owns the session's writer is being closed. It only touches the
+// shared socket deadline while target is the active data writer; another
+// stream's write, a queued control frame, and an idle session are unaffected.
+// The writer clears the deadline in endDataWriteLocked after observing the
+// timeout and releases writeAccess, allowing the close path to proceed.
+func (s *session) interruptDataWrite(target *stream) {
+	s.deadlineAccess.Lock()
+	if s.activeDataWrite == target {
+		_ = s.conn.SetWriteDeadline(time.Now())
+	}
+	s.deadlineAccess.Unlock()
+}
+
 func (s *session) setStreamWriteDeadline(target *stream, deadline time.Time) {
 	s.deadlineAccess.Lock()
 	target.writeDeadlineValue = deadline
