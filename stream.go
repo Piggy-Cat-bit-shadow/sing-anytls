@@ -42,6 +42,7 @@ type stream struct {
 
 	writeAccess     sync.Mutex
 	writeShutdown   atomic.Bool
+	forceCloseWrite atomic.Bool
 	peerFin         atomic.Bool
 	handshakeAccess sync.Mutex
 	handshakeDone   atomic.Bool
@@ -399,13 +400,14 @@ func (s *stream) CloseWrite() error {
 }
 
 func (s *stream) Close() error {
+	s.forceCloseWrite.Store(true)
 	closing := s.closeLocally(net.ErrClosed)
 	s.discardRead(net.ErrClosed)
 	if !closing {
 		return nil
 	}
 	// A blocked Write on this stream owns writeAccess until its socket I/O
-	// returns. Closing the stream must bound that wait: interrupt only this
+	// returns. Explicit Close must bound that wait: interrupt only this
 	// stream's active data write so the writer releases the mutex and the
 	// bounded FIN path can run (or observe the session teardown).
 	s.session.interruptDataWrite(s)
