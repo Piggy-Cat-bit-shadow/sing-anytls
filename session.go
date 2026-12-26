@@ -803,6 +803,15 @@ func (s *session) interruptDataWrite(target *stream) {
 
 func (s *session) setStreamWriteDeadline(target *stream, deadline time.Time) {
 	s.deadlineAccess.Lock()
+	select {
+	case <-target.done:
+		// The stream is locally closed and Close may have already set the
+		// immediate interrupt deadline for its blocked data write. Do not let
+		// a concurrent setter re-arm that writer and undo the interrupt.
+		s.deadlineAccess.Unlock()
+		return
+	default:
+	}
 	target.writeDeadlineValue = deadline
 	target.writeDeadline.Set(deadline)
 	if s.activeDataWrite == target && s.activeDataWriteKind == streamDeadlineWrite {
@@ -813,6 +822,14 @@ func (s *session) setStreamWriteDeadline(target *stream, deadline time.Time) {
 
 func (s *session) setStreamReadDeadline(target *stream, deadline time.Time) {
 	s.deadlineAccess.Lock()
+	select {
+	case <-target.done:
+		// See setStreamWriteDeadline: after local close a read-deadline setter
+		// must not undo the active lazy-handshake/data writer interrupt.
+		s.deadlineAccess.Unlock()
+		return
+	default:
+	}
 	target.readDeadlineValue = deadline
 	target.readDeadline.Set(deadline)
 	if s.activeDataWrite == target && s.activeDataWriteKind == streamDeadlineRead {
